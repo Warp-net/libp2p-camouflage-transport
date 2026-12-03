@@ -58,6 +58,8 @@ const (
 	BrowserIOS     = "ios"
 	BrowserAndroid = "android"
 	BrowserYandex  = "yandex"
+
+	BrowserRandomized = "randomized"
 )
 
 var defaultALPNProtos = []string{"h2", "http/1.1"}
@@ -66,6 +68,7 @@ var defaultALPNProtos = []string{"h2", "http/1.1"}
 var (
 	errHandshakeFailed = errors.New("dpi: TLS handshake failed")
 	errALPNMismatch    = errors.New("dpi: ALPN protocol not in allowed set")
+	errPQDowngrade     = errors.New("dpi: X25519MLKEM768 offered but not negotiated")
 )
 
 // temporaryHandshakeError marks handshake failures as temporary so listener
@@ -192,11 +195,20 @@ func clientTLSHandshake(conn net.Conn, cfg *CamouflageConfig) (net.Conn, error) 
 	}
 
 	uconn := utls.UClient(conn, utlsConfig, cfg.clientHelloID)
+	if err := uconn.BuildHandshakeState(); err != nil {
+		return nil, fmt.Errorf("uTLS build ClientHello: %w", err)
+	}
+	offeredPQ := clientOffersGroup(uconn, utls.X25519MLKEM768)
 
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.handshakeTimeout)
 	defer cancel()
 	if err := uconn.HandshakeContext(ctx); err != nil {
 		return nil, fmt.Errorf("uTLS handshake: %w", err)
+	}
+
+	if negotiated := clientNegotiatedGroup(uconn); offeredPQ && negotiated != utls.X25519MLKEM768 {
+		_ = uconn.Close()
+		return nil, fmt.Errorf("%w: got %v", errPQDowngrade, negotiated)
 	}
 
 	return uconn, nil
@@ -211,7 +223,13 @@ func serverTLSHandshake(conn net.Conn, cfg *CamouflageConfig) (net.Conn, error) 
 		return nil, errConfigNotInit //nolint:all
 	}
 
-	tlsConn := tls.Server(conn, cfg.serverTLSConfig)
+	var offeredPQ bool
+	serverCfg := cfg.serverTLSConfig.Clone()
+	serverCfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		offeredPQ = slices.Contains(hello.SupportedCurves, tls.X25519MLKEM768)
+		return nil, nil
+	}
+	tlsConn := tls.Server(conn, serverCfg)
 
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.handshakeTimeout)
 	defer cancel()
@@ -228,7 +246,28 @@ func serverTLSHandshake(conn net.Conn, cfg *CamouflageConfig) (net.Conn, error) 
 		return nil, fmt.Errorf("%w: got %q", errALPNMismatch, state.NegotiatedProtocol)
 	}
 
+	if offeredPQ && state.CurveID != tls.X25519MLKEM768 {
+		_ = tlsConn.Close()
+		return nil, fmt.Errorf("%w: got %v", errPQDowngrade, state.CurveID)
+	}
+
 	return tlsConn, nil
+}
+
+func clientOffersGroup(uconn *utls.UConn, group utls.CurveID) bool {
+	for _, ext := range uconn.Extensions {
+		if sc, ok := ext.(*utls.SupportedCurvesExtension); ok && slices.Contains(sc.Curves, group) {
+			return true
+		}
+	}
+	return false
+}
+
+func clientNegotiatedGroup(uconn *utls.UConn) utls.CurveID {
+	if uconn.ConnectionState().Version != utls.VersionTLS13 || uconn.HandshakeState.ServerHello == nil {
+		return 0
+	}
+	return uconn.HandshakeState.ServerHello.ServerShare.Group
 }
 
 // validateALPN checks whether the negotiated ALPN protocol is in the
@@ -245,13 +284,9 @@ func validateALPN(negotiated string, allowed []string) bool {
 }
 
 // browserToHelloID maps a human-readable browser name to a uTLS
-// ClientHelloID preset. Unknown names fall back to Chrome.
+// ClientHelloID preset. Empty and unknown names fall back to Chrome.
 func browserToHelloID(browser string) utls.ClientHelloID {
 	switch browser {
-	case BrowserChrome:
-		return utls.HelloChrome_Auto
-	case BrowserYandex:
-		return utls.HelloChrome_Auto
 	case BrowserFirefox:
 		return utls.HelloFirefox_Auto
 	case BrowserSafari:
@@ -262,8 +297,10 @@ func browserToHelloID(browser string) utls.ClientHelloID {
 		return utls.HelloIOS_Auto
 	case BrowserAndroid:
 		return utls.HelloAndroid_11_OkHttp
-	default:
+	case BrowserRandomized:
 		return utls.HelloRandomized
+	default:
+		return utls.HelloChrome_Auto
 	}
 }
 
