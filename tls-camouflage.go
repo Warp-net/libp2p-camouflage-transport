@@ -194,7 +194,10 @@ func clientTLSHandshake(conn net.Conn, cfg *CamouflageConfig) (net.Conn, error) 
 		InsecureSkipVerify: true, //nolint:gosec // identity verified by Noise
 	}
 
-	uconn := utls.UClient(conn, utlsConfig, cfg.clientHelloID)
+	uconn, err := newUClient(conn, utlsConfig, cfg.clientHelloID)
+	if err != nil {
+		return nil, fmt.Errorf("uTLS build ClientHello: %w", err)
+	}
 	if err := uconn.BuildHandshakeState(); err != nil {
 		return nil, fmt.Errorf("uTLS build ClientHello: %w", err)
 	}
@@ -252,6 +255,64 @@ func serverTLSHandshake(conn net.Conn, cfg *CamouflageConfig) (net.Conn, error) 
 	}
 
 	return tlsConn, nil
+}
+
+var randomizedHelloClients = []string{
+	utls.HelloRandomized.Client,
+	utls.HelloRandomizedALPN.Client,
+	utls.HelloRandomizedNoALPN.Client,
+}
+
+func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID) (*utls.UConn, error) {
+	if !slices.Contains(randomizedHelloClients, id.Client) {
+		return utls.UClient(conn, config, id), nil
+	}
+
+	spec, err := utls.UTLSIdToSpec(id)
+	if err != nil {
+		return nil, err
+	}
+	for _, ext := range spec.Extensions {
+		if alpn, ok := ext.(*utls.ALPNExtension); ok {
+			alpn.AlpnProtocols = config.NextProtos
+		}
+	}
+	alignPQKeyShare(&spec)
+
+	uconn := utls.UClient(conn, config, utls.HelloCustom)
+	if err := uconn.ApplyPreset(&spec); err != nil {
+		return nil, err
+	}
+	return uconn, nil
+}
+
+func alignPQKeyShare(spec *utls.ClientHelloSpec) {
+	var (
+		curves *utls.SupportedCurvesExtension
+		shares *utls.KeyShareExtension
+	)
+	for _, ext := range spec.Extensions {
+		switch e := ext.(type) {
+		case *utls.SupportedCurvesExtension:
+			curves = e
+		case *utls.KeyShareExtension:
+			shares = e
+		}
+	}
+	if curves == nil || shares == nil {
+		return
+	}
+
+	inGroups := slices.Contains(curves.Curves, utls.X25519MLKEM768)
+	inShares := slices.ContainsFunc(shares.KeyShares, func(ks utls.KeyShare) bool {
+		return ks.Group == utls.X25519MLKEM768
+	})
+	switch {
+	case inGroups && !inShares:
+		shares.KeyShares = slices.Insert(shares.KeyShares, 0, utls.KeyShare{Group: utls.X25519MLKEM768})
+	case inShares && !inGroups:
+		curves.Curves = slices.Insert(curves.Curves, 0, utls.X25519MLKEM768)
+	}
 }
 
 func clientOffersGroup(uconn *utls.UConn, group utls.CurveID) bool {

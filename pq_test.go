@@ -153,8 +153,8 @@ func TestFallbackFingerprints_NegotiateX25519MLKEM768(t *testing.T) {
 	}
 }
 
-func TestNonPQFingerprints_StillConnect(t *testing.T) {
-	for _, browser := range []string{BrowserFirefox, BrowserSafari, BrowserEdge, BrowserIOS, BrowserAndroid} {
+func TestNonDefaultFingerprints_Connect(t *testing.T) {
+	for _, browser := range []string{BrowserFirefox, BrowserSafari, BrowserEdge, BrowserIOS, BrowserAndroid, BrowserRandomized} {
 		t.Run(browser, func(t *testing.T) {
 			res := camoHandshake(t, configForFingerprint(t, browser))
 			require.NoError(t, res.clientErr)
@@ -193,4 +193,60 @@ func TestServer_RejectsDowngradeUnderGODEBUGTlsmlkem0(t *testing.T) {
 	res := camoHandshake(t, testCamoConfig(""))
 	require.ErrorIs(t, res.serverErr, errPQDowngrade)
 	require.ErrorIs(t, res.clientErr, errPQDowngrade)
+}
+
+func TestRandomizedFingerprint_HandshakesReliably(t *testing.T) {
+	cfg := configForFingerprint(t, BrowserRandomized)
+	for i := range 300 {
+		res := camoHandshake(t, cfg)
+		require.NoError(t, res.clientErr, "client handshake %d", i)
+		require.NoError(t, res.serverErr, "server handshake %d", i)
+
+		uconn := res.client.tlsConn.(*utls.UConn)
+		if clientOffersGroup(uconn, utls.X25519MLKEM768) {
+			assert.Equal(t, utls.X25519MLKEM768, clientNegotiatedGroup(uconn), "handshake %d", i)
+		}
+	}
+}
+
+func TestAlignPQKeyShare(t *testing.T) {
+	pq := utls.X25519MLKEM768
+	tests := []struct {
+		name                   string
+		groups                 []utls.CurveID
+		shares                 []utls.CurveID
+		wantGroups, wantShares []utls.CurveID
+	}{
+		{"group without key share", []utls.CurveID{pq, utls.X25519, utls.CurveP256}, []utls.CurveID{utls.X25519},
+			[]utls.CurveID{pq, utls.X25519, utls.CurveP256}, []utls.CurveID{pq, utls.X25519}},
+		{"key share without group", []utls.CurveID{utls.X25519, utls.CurveP256}, []utls.CurveID{pq, utls.X25519},
+			[]utls.CurveID{pq, utls.X25519, utls.CurveP256}, []utls.CurveID{pq, utls.X25519}},
+		{"both present", []utls.CurveID{pq, utls.X25519}, []utls.CurveID{pq, utls.X25519},
+			[]utls.CurveID{pq, utls.X25519}, []utls.CurveID{pq, utls.X25519}},
+		{"neither present", []utls.CurveID{utls.X25519, utls.CurveP256}, []utls.CurveID{utls.X25519},
+			[]utls.CurveID{utls.X25519, utls.CurveP256}, []utls.CurveID{utls.X25519}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			curves := &utls.SupportedCurvesExtension{Curves: tt.groups}
+			shares := &utls.KeyShareExtension{}
+			for _, g := range tt.shares {
+				shares.KeyShares = append(shares.KeyShares, utls.KeyShare{Group: g})
+			}
+			alignPQKeyShare(&utls.ClientHelloSpec{Extensions: []utls.TLSExtension{curves, shares}})
+
+			var gotShares []utls.CurveID
+			for _, ks := range shares.KeyShares {
+				gotShares = append(gotShares, ks.Group)
+			}
+			assert.Equal(t, tt.wantGroups, curves.Curves)
+			assert.Equal(t, tt.wantShares, gotShares)
+		})
+	}
+
+	t.Run("TLS 1.2 spec without key_share", func(t *testing.T) {
+		curves := &utls.SupportedCurvesExtension{Curves: []utls.CurveID{utls.X25519, utls.CurveP256}}
+		alignPQKeyShare(&utls.ClientHelloSpec{Extensions: []utls.TLSExtension{curves}})
+		assert.Equal(t, []utls.CurveID{utls.X25519, utls.CurveP256}, curves.Curves)
+	})
 }
