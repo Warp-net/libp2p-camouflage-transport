@@ -162,22 +162,20 @@ func TestHolePunch_CamouflageBothSidesDial(t *testing.T) {
 	go dialSide(a)
 	go dialSide(b)
 
-	var errs []error
+	var conns []*CamouflageConn
 	for i := 0; i < 2; i++ {
 		r := <-out
-		if r.err != nil {
-			errs = append(errs, r.err)
-		} else {
-			r.conn.Close()
-		}
+		require.NoError(t, r.err, "both sides dialed, so the roles come from the ClientHello randoms")
+		conns = append(conns, r.conn)
 	}
+	t.Cleanup(func() { _ = conns[0].Close(); _ = conns[1].Close() })
+	require.NotEqual(t, conns[0].isServer, conns[1].isServer, "exactly one side takes the server role")
 
-	for _, e := range errs {
-		t.Logf("camouflage handshake error: %v", e)
-	}
-	require.NotEmpty(t, errs,
-		"two TLS clients must not be able to complete a handshake, so Dial "+
-			"has to derive the role from the simultaneous-connect hint")
+	go func() { _, _ = conns[0].Write([]byte("ping")) }()
+	buf := make([]byte, 4)
+	n, err := conns[1].Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, "ping", string(buf[:n]))
 }
 
 func TestHolePunch_CamouflageClientServerControl(t *testing.T) {
@@ -235,15 +233,17 @@ func upgradeHolePunched(
 	remote peer.ID,
 	isClient bool,
 	camouflage bool,
+	isHinted bool,
 ) (transport.CapableConn, error) {
 	mc, err := manet.WrapNetConn(c)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(
-		network.WithSimultaneousConnect(context.Background(), isClient, "hole-punching"),
-		15*time.Second,
-	)
+	ctx := context.Background()
+	if isHinted {
+		ctx = network.WithSimultaneousConnect(ctx, isClient, "hole-punching")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	direction := network.DirOutbound
@@ -276,9 +276,11 @@ func TestHolePunch_FullStack(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		camouflage bool
+		isHinted   bool
 	}{
-		{"plain_tcp_control", false},
-		{"camouflage", true},
+		{"plain_tcp_control", false, true},
+		{"camouflage", true, true},
+		{"camouflage_without_hint", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := simultaneousOpenPair(t)
@@ -293,7 +295,7 @@ func TestHolePunch_FullStack(t *testing.T) {
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				c, err := upgradeHolePunched(tA, a, idB, true, tc.camouflage)
+				c, err := upgradeHolePunched(tA, a, idB, true, tc.camouflage, tc.isHinted)
 				errA = err
 				if c != nil {
 					c.Close()
@@ -301,7 +303,7 @@ func TestHolePunch_FullStack(t *testing.T) {
 			}()
 			go func() {
 				defer wg.Done()
-				c, err := upgradeHolePunched(tB, b, idA, false, tc.camouflage)
+				c, err := upgradeHolePunched(tB, b, idA, false, tc.camouflage, tc.isHinted)
 				errB = err
 				if c != nil {
 					c.Close()

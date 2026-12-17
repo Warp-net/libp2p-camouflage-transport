@@ -83,7 +83,7 @@ func captureClientHello(t *testing.T, browser string, fragmentSize, handshakeLen
 	require.NoError(t, err)
 
 	s := NewSpoofConn(mc, fragmentSize, handshakeLen, 0, defaultSNI)
-	_, _ = clientTLSHandshake(s, cfg)
+	_, _, _ = clientTLSHandshake(s, cfg)
 
 	require.NotEmpty(t, cap.writes, "no ClientHello was written")
 	return cap
